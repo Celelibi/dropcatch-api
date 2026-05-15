@@ -1,0 +1,460 @@
+#!/bin/env python3
+
+import argparse
+import configparser
+import enum
+import itertools as it
+import json
+import locale
+import logging
+import logging.config
+import os
+import re
+import sys
+import typing
+
+
+import dropcatchapi
+
+
+SELFPATH = os.path.dirname(os.path.realpath(sys.modules[__name__].__file__))
+
+
+
+# pylint: disable=invalid-name
+def logging_getHandler(name):
+    """Get the logging handler with the given name."""
+
+    for h in logging.getLogger().handlers:
+        if h.name == name:
+            return h
+    return None
+
+
+
+def config_read(filename):
+    """Read the give config file and return a dict."""
+
+    logging.info("Reading config file %s", filename)
+    config = configparser.ConfigParser()
+    config.read(filename)
+
+    if "auth" not in config:
+        raise ValueError("Malformed config file: requires an 'auth' section.")
+
+    retval = dict(config["auth"])
+
+    printcreds = retval.copy()
+    if "password" in printcreds:
+        printcreds["password"] = "[censored]"
+    logging.debug("Read credentials: %r", printcreds)
+
+    return retval
+
+
+
+def token_read(filename):
+    """Read the give token file and return a dict."""
+
+    logging.info("Reading token file %s", filename)
+    config = configparser.ConfigParser()
+    config.read(filename)
+
+    if "token" not in config:
+        return None
+
+    retval = dict(config["token"])
+    logging.debug("Read token: %r", retval)
+    return retval
+
+
+
+def token_write(filename, token):
+    """Write the give token file."""
+
+    logging.debug("Writing token: %r", token)
+    if token is None or token.get("token") is None:
+        logging.error("Not writing malformed token: %r", token)
+        logging.error("Should be of the form {\"token\": \"...\"}")
+        return
+
+    logging.info("Writing token file %s", filename)
+    config = configparser.ConfigParser()
+    config["token"] = token
+    with open(filename, "w") as fp:
+        config.write(fp)
+
+
+
+def printres(res, inlist=False):
+    """Prints a result from the DropCatch API."""
+
+    if isinstance(res, dropcatchapi.DropCatchIterable):
+        fieldnames = [f["name"] for f in res.items_type.desc["fields"]]
+        print("#", " ".join(fieldnames))
+
+        for e in res:
+            printres(e, inlist=True)
+        return
+
+    if hasattr(res, "items") and hasattr(res, "total_records"):
+        itemsdesc = next(iter(f for f in res.desc["fields"] if f["name"] == "items"))
+        assert typing.get_origin(itemsdesc["type"]) is list
+
+        itemstype, = typing.get_args(itemsdesc["type"])
+        fieldnames = [f["name"] for f in itemstype.desc["fields"]]
+        print("#", " ".join(fieldnames))
+
+        for e in res.items:
+            printres(e, inlist=True)
+        if res.total_records > len(res.items):
+            print(f"... ({res.total_records - len(res.items)} more items)")
+        if res.cursor:
+            if res.cursor.previous:
+                print("prev token:", res.cursor.previous)
+            if res.cursor.next_:
+                print("next token:", res.cursor.next_)
+
+        return
+
+    fields = {f["name"]: f for f in res.desc["fields"]}
+
+    if inlist:
+        print(" ".join(str(getattr(res, name)) for name in fields))
+        return
+
+    origin_types = {}
+    for name, f in fields.items():
+        t = strip_optional(f["type"])
+        if typing.get_origin(t) is not None:
+            t = typing.get_origin(t)
+        origin_types[name] = t
+
+    # Print lists last
+    for name, f in fields.items():
+        v = getattr(res, name)
+        # Don't print list, unless they're None (because it was optional)
+        islist = origin_types[name] is list
+        if not islist or v is None:
+            # Also don't print None if it's the default and it's not a list
+            if islist or v is not None or f["required"] or f["default"] is not None:
+                print(f"{name}:", v)
+
+    for name, f in fields.items():
+        v = getattr(res, name)
+        if v is None or origin_types[name] is not list:
+            continue
+        print(f"{name}:")
+        itemstype, = typing.get_args(strip_optional(f["type"]))
+        fieldnames = [field["name"] for field in itemstype.desc["fields"]]
+        print("#", " ".join(fieldnames))
+        for e in v:
+            printres(e, inlist=True)
+
+
+
+class ArgparseBoolAction(argparse.Action):
+    """Action class for booleans.
+
+    From a --name option it generates --no-name. It handles all the standard
+    values assigmnets y, yes, true, 1 for True, and n, no, false, 0 for False.
+    If no value is given, a True value is assumed.
+    If the --no-* argument is used, the truth of the value is flipped."""
+
+    pos_values = ["y", "yes", "true", "1"]
+    neg_values = ["n", "no", "false", "0"]
+
+    def __init__(self, option_strings, *args, **kwargs):
+        #kwargs.setdefault("type", bool)
+        kwargs.setdefault("choices", self.pos_values + self.neg_values)
+        kwargs.setdefault("nargs", "?")
+        kwargs.setdefault("const", True)
+
+        if kwargs["nargs"] != "?":
+            raise ValueError("nargs with ArgparseBoolAction must be \"?\"")
+
+        neg_options = ["--no-" + o.removeprefix("--") for o in option_strings if o.startswith("--")]
+        option_strings += neg_options
+        self.neg_option_strings = neg_options
+        super().__init__(option_strings, *args, **kwargs)
+
+
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values in self.pos_values:
+            values = True
+        elif values in self.neg_values:
+            values = False
+        elif values is None:
+            values = self.const
+        elif values is self.const or values is self.default:
+            pass
+        else:
+            raise ValueError(f"ArgparseBoolAction: unrecognized value {values!r}")
+
+        if option_string in self.neg_option_strings:
+            values = not values
+
+        if option_string in self.option_strings:
+            setattr(namespace, self.dest, values)
+
+
+
+def snake_case_to_kebab(snake):
+    """Turn a snake_case name to a kebab-case name."""
+    return snake.rstrip("_").replace("_", "-").lower()
+
+
+
+def strip_optional(t):
+    if typing.get_origin(t) is not typing.Union:
+        return t
+    args = [a for a in typing.get_args(t) if a is not type(None)]
+    if len(args) == 1:
+        return args[0]
+    if len(args) == 0:
+        return type(None)
+    return t
+
+
+def is_simple_type(t, include_containers=False):
+    """Returns whether a type t is a so-called "simple type". A simple type can
+    be: None, bool, int, float, str. Or an Union thereof."""
+
+    simple_types = {type(None), bool, int, float, str}
+    container_types = {list, set}
+
+    if t in simple_types:
+        return True
+
+    # Turn list[str] to str to determine if it's a simple type
+    if include_containers and typing.get_origin(t) in container_types:
+        t = typing.get_args(t)[0]
+        return is_simple_type(t, include_containers)
+
+    if typing.get_origin(t) is typing.Union:
+        ts = typing.get_args(t)
+        return all(is_simple_type(a, include_containers) for a in ts)
+
+    if issubclass(t, enum.Enum):
+        return all(is_simple_type(type(e.value), include_containers) for e in t)
+
+    return False
+
+
+def iter_simple_fields(param):
+    """Recursively iterate on the parameter type and yield the full path of
+    fields from param to all the leaves."""
+
+    if is_simple_type(param["type"], include_containers=True):
+        yield [param]
+        return
+
+    for field in param["type"].desc["fields"]:
+        for f in iter_simple_fields(field):
+            yield [param] + f
+
+
+
+def fieldchain_to_arg(fieldchain):
+    """Turns a field-chain to a program argument. Returns an argument name an a
+    kwargs to pass to parser.add_argument()."""
+
+    argname = [snake_case_to_kebab(a["name"]) for a in fieldchain]
+    argname = "--" + "-".join(argname)
+    kwargs = {}
+
+    if not all(a["help"] is None for a in fieldchain):
+        hlp = [a["help"] for a in fieldchain if a["help"] is not None]
+        kwargs["help"] = " ".join(h.rstrip(".") + "." for h in hlp)
+
+    typ = strip_optional(fieldchain[-1]["type"])
+    is_list = typing.get_origin(typ) is list
+
+
+    if is_list:
+        typ = strip_optional(typing.get_args(typ)[0])
+        if not is_simple_type(typ):
+            raise ValueError("Lists of complex types as argument not supported")
+        kwargs["action"] = "extend"
+        kwargs["nargs"] = "+"
+        kwargs["metavar"] = argname.removeprefix("--").removesuffix("s")
+
+    if typ is bool:
+        # What about list of bools?
+        typ = str # Must be str, because type conversion happen before the action is called
+        kwargs["action"] = ArgparseBoolAction
+        kwargs["nargs"] = "?"
+    elif issubclass(typ, enum.Enum):
+        enumtype = typ
+        def enum_convert(value):
+            v = next(e for e in enumtype if e.name.lower() == value.lower())
+            return v
+
+        # Lists of enum don't need a metavar, they've got choices
+        kwargs.pop("metavar", None)
+        kwargs["choices"] = typ
+        typ = enum_convert
+
+    kwargs["type"] = typ
+
+    return argname, kwargs
+
+
+
+def obj_from_ns(mapping, ns):
+    """Make an object (either a dict or a simple type) from an argparse
+    Namespace and a mapping.
+    The mapping is a list of pairs (chain, nsname) where the nsname is the name
+    of the Namespace attribute. And the chain is a list of types describing how
+    to navigate the dataclasses fields to get to the final field to set."""
+
+    # Just return the value when there's no chain of properties
+    if len(mapping) == 1:
+        chain, nsname = mapping[0]
+        if len(chain) == 0:
+            return getattr(ns, nsname)
+
+    # Otherwise, return a dict
+    retval = {}
+
+    mapping.sort(key=lambda pair: pair[0][0]["name"])
+    for target, submap in it.groupby(mapping, key=lambda pair: pair[0][0]):
+        submap = [(chain[1:], nsname) for chain, nsname in submap]
+        assert len(submap) > 0
+
+        val = obj_from_ns(submap, ns)
+
+        if len(submap[0][0]) == 0:
+            if "default" in target and val == target["default"]:
+                continue
+        else:
+            if val == {}:
+                continue
+
+        retval[target["name"]] = val
+
+    return retval
+
+
+
+def make_nskwargs(mapping):
+    """Returns a function nskwargs(ns) that makes a kwargs dict from an
+    argparse namespace."""
+
+    def nskwargs(ns):
+        kwargs = obj_from_ns(mapping, ns)
+        root_keys_desc = {chain[0]["name"]: chain[0] for chain, _ in mapping}
+
+        def inst_type(t, v):
+            t = strip_optional(t)
+            o = typing.get_origin(t)
+            if o is None:
+                if is_simple_type(t):
+                    return t(v)
+                return t.from_value(v)
+
+            # There shouldn't be a generic type on the simple types like str[T]
+            assert not is_simple_type(o)
+
+            # What's left are containers
+            t = typing.get_args(t)[0]
+            return [inst_type(t, x) for x in v]
+
+        kwargs = {k: inst_type(root_keys_desc[k]["type"], v) for k, v in kwargs.items()}
+        return kwargs
+
+    return nskwargs
+
+
+
+def add_endpoint_arguments(parser, api):
+    """Add paramuments to an ArgumentParser that corresponds to a set of API
+    endpoints."""
+
+    subparser = parser.add_subparsers(required=True, help="Commande à effectuer")
+    for fullname, desc in api.items():
+        name = fullname.replace("_", "")
+        method_parser = subparser.add_parser(name, aliases=[fullname], help=desc["help"])
+        mapping = []
+
+        for param in desc["required_params"]:
+            for fieldchain in iter_simple_fields(param):
+                argname, kwargs = fieldchain_to_arg(fieldchain)
+                a = method_parser.add_argument(argname, required=True, **kwargs)
+                mapping.append((fieldchain, a.dest))
+
+        for param in desc["optional_params"]:
+            d = param["default"]
+            for fieldchain in iter_simple_fields(param):
+                argname, kwargs = fieldchain_to_arg(fieldchain)
+                a = method_parser.add_argument(argname, default=d, **kwargs)
+                mapping.append((fieldchain, a.dest))
+
+        method_parser.set_defaults(method=desc["method"], nskwargs=make_nskwargs(mapping))
+
+
+
+def main():
+    # pylint: disable=missing-function-docstring
+    locale.setlocale(locale.LC_ALL, "")
+    logging.config.fileConfig(os.path.join(SELFPATH, "logconf.ini"),
+                              disable_existing_loggers=False)
+
+    parser = argparse.ArgumentParser(description="DropCatch CLI")
+    parser.add_argument("--config", "-c", metavar="configfile",
+                        help="Fichier de configuration")
+    parser.add_argument("--tokenfile", "-t", metavar="tokenfile",
+                        help="Fichier de stockage du token d'authentification")
+    parser.add_argument("--verbose", "-v", action="count", default=0,
+                        help="Augmente le niveau de verbosité")
+    parser.add_argument("--quiet", "-q", action="count", default=0,
+                        help="Diminue le niveau de verbosité")
+
+    add_endpoint_arguments(parser, dropcatchapi.DropCatch.endpoints)
+
+    args = parser.parse_args()
+    configpath = args.config
+    tokenpath = args.tokenfile
+    verbose = args.verbose - args.quiet
+
+    loglevels = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"]
+    ch = logging_getHandler("consoleHandler")
+    curlevel = logging.getLevelName(ch.level)
+    curlevel = loglevels.index(curlevel)
+    verbose = min(len(loglevels) - 1, max(0, curlevel + verbose))
+    ch.setLevel(loglevels[verbose])
+
+    if configpath is None:
+        configpath = os.path.join(SELFPATH, "dropcatch.ini")
+
+    if tokenpath is None:
+        tokenpath = os.path.join(SELFPATH, "dropcatch_token.ini")
+
+    creds = config_read(configpath)
+    token = token_read(tokenpath)
+    if token is not None:
+        token = token["token"]
+
+    dc = dropcatchapi.DropCatch(creds["clientid"], creds["password"])
+    dc.auth_token = token
+
+    kwargs = args.nskwargs(args)
+    try:
+        res = args.method(dc, **kwargs)
+    except dropcatchapi.APIError as e:
+        if isinstance(e.info, dropcatchapi.ProblemDetails):
+            logging.error("%s. %s: %r", e, e.info.title, e.info.errors)
+        else:
+            logging.error("%s. %r", e, e.info)
+        return
+
+    printres(res)
+
+    if dc.auth_token != token:
+        token_write(tokenpath, {"token": dc.auth_token})
+
+
+
+if __name__ == "__main__":
+    sys.exit(main())
